@@ -20,7 +20,7 @@ uint8_t UsbSerialHostTerminalScreen::_transportItems(ListItem* out, uint8_t max)
   if (max < 5) return 0;
   snprintf(_baudLabel, sizeof(_baudLabel), "%lu", (unsigned long)_config.baud);
   snprintf(_formatLabel, sizeof(_formatLabel), "%c%c%c", '0' + _config.dataBits, _config.parity, '0' + _config.stopBits);
-  out[0] = {"Preset",      "..."};
+  out[0] = {"Preset",      _presetLabel};
   out[1] = {"Baud Rate",   _baudLabel};
   out[2] = {"Format",      _formatLabel};
   out[3] = {"DTR/RTS",     _config.dtrRts ? "On" : "Off"};
@@ -33,8 +33,8 @@ void UsbSerialHostTerminalScreen::_onTransportItem(uint8_t index) {
     case 0: _applyPreset();                    break;
     case 1: _configBaud();                     break;
     case 2: _configFormat();                   break;
-    case 3: _config.dtrRts = !_config.dtrRts;  break;
-    case 4: _receivedCrEndsLine = !_receivedCrEndsLine; break;
+    case 3: _config.dtrRts = !_config.dtrRts;  _presetLabel = "-"; break;
+    case 4: _receivedCrEndsLine = !_receivedCrEndsLine; _presetLabel = "-"; break;
     default:                                   break;
   }
   _refreshItems();
@@ -57,10 +57,10 @@ void UsbSerialHostTerminalScreen::_applyPreset() {
   _config.stopBits = 1;
   _config.dtrRts   = false;  // never auto-reset a board the user just wired up
   _receivedCrEndsLine = false;
-  if      (!strcmp(v, "obd"))    { _config.baud = 38400;  _receivedCrEndsLine = true; }
-  else if (!strcmp(v, "esp"))    { _config.baud = 115200; }
-  else if (!strcmp(v, "pico"))   { _config.baud = 115200; }
-  else if (!strcmp(v, "router")) { _config.baud = 9600;   }
+  if      (!strcmp(v, "obd"))    { _config.baud = 38400;  _receivedCrEndsLine = true; _presetLabel = "ELM327 / OBD"; }
+  else if (!strcmp(v, "esp"))    { _config.baud = 115200; _presetLabel = "ESP32 / Arduino"; }
+  else if (!strcmp(v, "pico"))   { _config.baud = 115200; _presetLabel = "Pi Pico"; }
+  else if (!strcmp(v, "router")) { _config.baud = 9600;   _presetLabel = "Router console"; }
 }
 
 void UsbSerialHostTerminalScreen::_configBaud() {
@@ -88,10 +88,11 @@ void UsbSerialHostTerminalScreen::_configBaud() {
   }
   if (strcmp(value, "custom") != 0) {
     _config.baud = strtoul(value, nullptr, 10);
+    _presetLabel = "-";
     return;
   }
   const int custom = InputNumberAction::popup("Custom Baud Rate", 300, 2000000, _config.baud);
-  if (!InputNumberAction::wasCancelled()) _config.baud = custom;
+  if (!InputNumberAction::wasCancelled()) { _config.baud = custom; _presetLabel = "-"; }
 }
 
 void UsbSerialHostTerminalScreen::_configFormat() {
@@ -104,6 +105,7 @@ void UsbSerialHostTerminalScreen::_configFormat() {
   _config.dataBits = value[0] - '0';
   _config.parity   = value[1];
   _config.stopBits = value[2] - '0';
+  _presetLabel     = "-";
 }
 
 // Opens the adapter at each common rate and keeps the one whose bytes look like
@@ -160,10 +162,11 @@ bool UsbSerialHostTerminalScreen::_autoBaud() {
 
   render();  // clear the "Detecting..." box before the (narrower) result box
   if (bestBaud == 0) {
-    ShowStatusAction::show("No baud rate detected", -1);  // wait for a key
+    ShowStatusAction::show("Baud rate not detected", -1);  // wait for a key
     return false;  // _refreshItems() repaints the frame after this returns
   }
   _config.baud = bestBaud;
+  _presetLabel = "-";
   char msg[32];
   snprintf(msg, sizeof(msg), "Detected %lu baud", (unsigned long)bestBaud);
   ShowStatusAction::show(msg, 1200);

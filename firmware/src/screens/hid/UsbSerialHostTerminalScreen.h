@@ -36,6 +36,7 @@ protected:
 private:
   UsbHostUtil::SerialConfig _config;
   bool _receivedCrEndsLine = false;
+  const char* _presetLabel = "-";  // name of the applied preset, "-" once edited
   char _baudLabel[12]  = {};
   char _formatLabel[4] = {};
 
