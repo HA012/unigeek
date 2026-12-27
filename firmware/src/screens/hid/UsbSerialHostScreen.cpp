@@ -4,6 +4,7 @@
 
 #include "core/Device.h"
 #include "core/ScreenManager.h"
+#include "ui/actions/ConfirmAction.h"
 #include "screens/hid/UsbSerialHostTerminalScreen.h"
 #include "utils/usb/UsbProfile.h"
 
@@ -49,6 +50,14 @@ void UsbSerialHostScreen::onUpdate() {
       return;
     }
     if (dir == INavigation::DIR_BACK || (_state != ST_RUNNING && dir == INavigation::DIR_PRESS)) {
+      // Leaving cuts the 5V output. Confirm only when the board is actually
+      // powering a device, so backing out of an empty screen stays instant.
+      UsbHostUtil::DeviceInfo dev;
+      if (_state == ST_RUNNING && _power == POWER_BOARD &&
+          UsbHostUtil::instance().device(dev) && !ConfirmAction::popup("Power off device?")) {
+        render();
+        return;
+      }
       Screen.goBack();
       return;
     }

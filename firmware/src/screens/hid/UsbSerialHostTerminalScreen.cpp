@@ -83,10 +83,7 @@ void UsbSerialHostTerminalScreen::_configBaud() {
   const char* value = InputSelectAction::popup("Baud Rate", bauds, count, listed ? current : "custom");
   if (!value) return;
   if (!strcmp(value, "auto")) {
-    const bool found = _autoBaud();
-    char msg[32];
-    if (found) snprintf(msg, sizeof(msg), "Detected %lu baud", (unsigned long)_config.baud);
-    ShowStatusAction::show(found ? msg : "No baud rate detected", found ? 1200 : -1);
+    _autoBaud();  // shows its own progress and result
     return;
   }
   if (strcmp(value, "custom") != 0) {
@@ -118,6 +115,10 @@ bool UsbSerialHostTerminalScreen::_autoBaud() {
   static constexpr uint32_t RATES[] = {115200, 9600, 38400, 57600, 19200, 230400, 4800, 460800};
   auto& host = UsbHostUtil::instance();
 
+  // Repaint the setup list first, like the network terminals: it clears the
+  // baud popup so the status box sits over the framed list, not over popup
+  // remnants. _refreshItems() repaints again once detection returns.
+  render();
   ShowStatusAction::show("Detecting baud rate...", 0);
 
   uint32_t bestBaud  = 0;
@@ -126,11 +127,13 @@ bool UsbSerialHostTerminalScreen::_autoBaud() {
 
   for (uint32_t rate : RATES) {
     UsbHostUtil::SerialConfig cfg = _config;
-    cfg.baud = rate;
+    cfg.baud   = rate;
+    cfg.dtrRts = false;  // probing must not assert DTR and reset an attached board
     if (!host.openSerial(cfg)) continue;
 
     // Drop whatever was framed at the previous (wrong) rate while it settles.
-    for (uint32_t t = millis(); millis() - t < 60;) host.readSerial(buf, sizeof(buf));
+    // delay() yields so the USB task can run and the watchdog stays fed.
+    for (uint32_t t = millis(); millis() - t < 60;) { host.readSerial(buf, sizeof(buf)); delay(2); }
 
     int printable = 0, total = 0;
     for (int pass = 0; pass < 2 && total < 4; ++pass) {
@@ -143,6 +146,7 @@ bool UsbSerialHostTerminalScreen::_autoBaud() {
           const uint8_t c = buf[i];
           if ((c >= 0x20 && c <= 0x7E) || c == '\r' || c == '\n' || c == '\t') ++printable;
         }
+        delay(2);  // yield between reads; the stream buffer holds data meanwhile
       }
     }
     host.closeSerial();
@@ -154,9 +158,16 @@ bool UsbSerialHostTerminalScreen::_autoBaud() {
     }
   }
 
-  if (bestBaud == 0) return false;
+  render();  // clear the "Detecting..." box before the (narrower) result box
+  if (bestBaud == 0) {
+    ShowStatusAction::show("No baud rate detected", -1);  // wait for a key
+    return false;  // _refreshItems() repaints the frame after this returns
+  }
   _config.baud = bestBaud;
-  return true;
+  char msg[32];
+  snprintf(msg, sizeof(msg), "Detected %lu baud", (unsigned long)bestBaud);
+  ShowStatusAction::show(msg, 1200);
+  return true;  // _refreshItems() repaints the frame after this returns
 }
 
 TerminalTransport* UsbSerialHostTerminalScreen::_createTransport() {
