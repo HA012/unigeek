@@ -102,6 +102,8 @@ protected:
   void _refreshItems();
   void _pushInfo(const String& message);  // shown on screen, not logged
   bool _running() const { return _state == STATE_RUNNING; }
+  // Set what Enter sends; the label refreshes on the next _refreshItems().
+  void _setLineEnding(LineEnding ending) { _lineEnding = ending; }
 
 private:
   enum State : uint8_t { STATE_CONFIG, STATE_RUNNING };

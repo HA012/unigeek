@@ -44,23 +44,27 @@ void UsbSerialHostTerminalScreen::_applyPreset() {
   static constexpr InputSelectAction::Option presets[] = {
     {"ELM327 / OBD",    "obd"},
     {"ESP32 / Arduino", "esp"},
+    {"ESP32 CLI",       "cli"},
     {"Pi Pico",         "pico"},
     {"Router console",  "router"},
   };
-  const char* v = InputSelectAction::popup("Preset", presets, 4, nullptr);
+  const char* v = InputSelectAction::popup("Preset", presets, 5, nullptr);
   if (!v) return;
 
-  // Every preset is 8N1; they differ in rate, flow lines and how a received CR
-  // is shown. Line Ending (what Enter sends) stays on its own row.
+  // Every preset is 8N1 with no flow control; they differ in rate, how a
+  // received CR is shown, and what Enter sends. ESP32 CLI fits text-command
+  // firmwares on a native-USB board (Marauder, Bit Pirate, Deauther): there the
+  // baud is nominal and LF is what matters.
   _config.dataBits = 8;
   _config.parity   = 'N';
   _config.stopBits = 1;
   _config.dtrRts   = false;  // never auto-reset a board the user just wired up
   _receivedCrEndsLine = false;
-  if      (!strcmp(v, "obd"))    { _config.baud = 38400;  _receivedCrEndsLine = true; _presetLabel = "ELM327 / OBD"; }
-  else if (!strcmp(v, "esp"))    { _config.baud = 115200; _presetLabel = "ESP32 / Arduino"; }
-  else if (!strcmp(v, "pico"))   { _config.baud = 115200; _presetLabel = "Pi Pico"; }
-  else if (!strcmp(v, "router")) { _config.baud = 9600;   _presetLabel = "Router console"; }
+  if      (!strcmp(v, "obd"))    { _config.baud = 38400;  _receivedCrEndsLine = true; _setLineEnding(LINE_END_CR); _presetLabel = "ELM327 / OBD"; }
+  else if (!strcmp(v, "esp"))    { _config.baud = 115200; _setLineEnding(LINE_END_LF); _presetLabel = "ESP32 / Arduino"; }
+  else if (!strcmp(v, "cli"))    { _config.baud = 115200; _setLineEnding(LINE_END_LF); _presetLabel = "ESP32 CLI"; }
+  else if (!strcmp(v, "pico"))   { _config.baud = 115200; _setLineEnding(LINE_END_CR); _presetLabel = "Pi Pico"; }
+  else if (!strcmp(v, "router")) { _config.baud = 9600;   _setLineEnding(LINE_END_CR); _presetLabel = "Router console"; }
 }
 
 void UsbSerialHostTerminalScreen::_configBaud() {
