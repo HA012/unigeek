@@ -51,18 +51,19 @@ void UsbSerialHostTerminalScreen::_applyPreset() {
   const char* v = InputSelectAction::popup("Preset", presets, 5, nullptr);
   if (!v) return;
 
-  // Every preset is 8N1 with no flow control; they differ in rate, how a
-  // received CR is shown, and what Enter sends. ESP32 CLI fits text-command
+  // Every preset is 8N1; they differ in rate, how a received CR is shown, what
+  // Enter sends, and whether DTR/RTS is asserted. ESP32 CLI fits text-command
   // firmwares on a native-USB board (Marauder, Bit Pirate, Deauther): there the
-  // baud is nominal and LF is what matters.
+  // baud is nominal, LF is what matters, and DTR must be asserted or the CDC
+  // device keeps its serial closed and sends nothing.
   _config.dataBits = 8;
   _config.parity   = 'N';
   _config.stopBits = 1;
-  _config.dtrRts   = false;  // never auto-reset a board the user just wired up
+  _config.dtrRts   = false;  // default off: never auto-reset a board the user just wired up
   _receivedCrEndsLine = false;
   if      (!strcmp(v, "obd"))    { _config.baud = 38400;  _receivedCrEndsLine = true; _setLineEnding(LINE_END_CR); _presetLabel = "ELM327 / OBD"; }
   else if (!strcmp(v, "esp"))    { _config.baud = 115200; _setLineEnding(LINE_END_LF); _presetLabel = "ESP32 / Arduino"; }
-  else if (!strcmp(v, "cli"))    { _config.baud = 115200; _setLineEnding(LINE_END_LF); _presetLabel = "ESP32 CLI"; }
+  else if (!strcmp(v, "cli"))    { _config.baud = 115200; _config.dtrRts = true; _setLineEnding(LINE_END_LF); _presetLabel = "ESP32 CLI"; }
   else if (!strcmp(v, "pico"))   { _config.baud = 115200; _setLineEnding(LINE_END_CR); _presetLabel = "Pi Pico"; }
   else if (!strcmp(v, "router")) { _config.baud = 9600;   _setLineEnding(LINE_END_CR); _presetLabel = "Router console"; }
 }
