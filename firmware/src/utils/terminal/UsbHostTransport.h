@@ -26,6 +26,11 @@ protected:
 private:
   UsbHostUtil::SerialConfig _config;
   usb::SerialChip           _chip = usb::CHIP_NONE;
+
+  // Live 5V reading for the header, refreshed at most once a second. Mutable so
+  // the const status() can cache it between the terminal's frequent polls.
+  mutable uint32_t _powerPollMs = 0;
+  mutable char     _powerSuffix[12] = {};
 };
 
 #endif  // DEVICE_HAS_USB_HOST

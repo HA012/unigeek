@@ -39,8 +39,10 @@ private:
   char _baudLabel[12]  = {};
   char _formatLabel[4] = {};
 
+  void _applyPreset();
   void _configBaud();
   void _configFormat();
+  bool _autoBaud();  // probe common rates; false if none looked like serial text
 };
 
 #endif  // DEVICE_HAS_USB_HOST

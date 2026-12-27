@@ -4,6 +4,7 @@
 
 #include "ui/actions/InputNumberAction.h"
 #include "ui/actions/InputSelectAction.h"
+#include "ui/actions/ShowStatusAction.h"
 #include "utils/terminal/UsbHostTransport.h"
 
 const char* UsbSerialHostTerminalScreen::_startFailedMessage() const {
@@ -16,25 +17,50 @@ const char* UsbSerialHostTerminalScreen::_startFailedMessage() const {
 }
 
 uint8_t UsbSerialHostTerminalScreen::_transportItems(ListItem* out, uint8_t max) {
-  if (max < 4) return 0;
+  if (max < 5) return 0;
   snprintf(_baudLabel, sizeof(_baudLabel), "%lu", (unsigned long)_config.baud);
   snprintf(_formatLabel, sizeof(_formatLabel), "%c%c%c", '0' + _config.dataBits, _config.parity, '0' + _config.stopBits);
-  out[0] = {"Baud Rate", _baudLabel};
-  out[1] = {"Format",    _formatLabel};
-  out[2] = {"DTR/RTS",   _config.dtrRts ? "On" : "Off"};
-  out[3] = {"Received CR", _receivedCrEndsLine ? "New line" : "Rewrite line"};
-  return 4;
+  out[0] = {"Preset",      "..."};
+  out[1] = {"Baud Rate",   _baudLabel};
+  out[2] = {"Format",      _formatLabel};
+  out[3] = {"DTR/RTS",     _config.dtrRts ? "On" : "Off"};
+  out[4] = {"Received CR", _receivedCrEndsLine ? "New line" : "Rewrite line"};
+  return 5;
 }
 
 void UsbSerialHostTerminalScreen::_onTransportItem(uint8_t index) {
   switch (index) {
-    case 0: _configBaud();                     break;
-    case 1: _configFormat();                   break;
-    case 2: _config.dtrRts = !_config.dtrRts;  break;
-    case 3: _receivedCrEndsLine = !_receivedCrEndsLine; break;
+    case 0: _applyPreset();                    break;
+    case 1: _configBaud();                     break;
+    case 2: _configFormat();                   break;
+    case 3: _config.dtrRts = !_config.dtrRts;  break;
+    case 4: _receivedCrEndsLine = !_receivedCrEndsLine; break;
     default:                                   break;
   }
   _refreshItems();
+}
+
+void UsbSerialHostTerminalScreen::_applyPreset() {
+  static constexpr InputSelectAction::Option presets[] = {
+    {"ELM327 / OBD",    "obd"},
+    {"ESP32 / Arduino", "esp"},
+    {"Pi Pico",         "pico"},
+    {"Router console",  "router"},
+  };
+  const char* v = InputSelectAction::popup("Preset", presets, 4, nullptr);
+  if (!v) return;
+
+  // Every preset is 8N1; they differ in rate, flow lines and how a received CR
+  // is shown. Line Ending (what Enter sends) stays on its own row.
+  _config.dataBits = 8;
+  _config.parity   = 'N';
+  _config.stopBits = 1;
+  _config.dtrRts   = false;  // never auto-reset a board the user just wired up
+  _receivedCrEndsLine = false;
+  if      (!strcmp(v, "obd"))    { _config.baud = 38400;  _receivedCrEndsLine = true; }
+  else if (!strcmp(v, "esp"))    { _config.baud = 115200; }
+  else if (!strcmp(v, "pico"))   { _config.baud = 115200; }
+  else if (!strcmp(v, "router")) { _config.baud = 9600;   }
 }
 
 void UsbSerialHostTerminalScreen::_configBaud() {
@@ -42,6 +68,7 @@ void UsbSerialHostTerminalScreen::_configBaud() {
   snprintf(current, sizeof(current), "%lu", (unsigned long)_config.baud);
 
   InputSelectAction::Option bauds[] = {
+    {"Auto-detect", "auto"},
     {"Custom", "custom"},
     {"9600",   "9600"},   {"19200",  "19200"},  {"38400",  "38400"},  {"57600",  "57600"},
     {"115200", "115200"}, {"230400", "230400"}, {"460800", "460800"}, {"921600", "921600"},
@@ -50,11 +77,18 @@ void UsbSerialHostTerminalScreen::_configBaud() {
 
   // A rate that isn't listed is the custom one: show it there, selected.
   bool listed = false;
-  for (uint8_t i = 1; i < count; ++i) listed |= strcmp(bauds[i].value, current) == 0;
-  if (!listed) bauds[0].sublabel = current;
+  for (uint8_t i = 2; i < count; ++i) listed |= strcmp(bauds[i].value, current) == 0;
+  if (!listed) bauds[1].sublabel = current;
 
   const char* value = InputSelectAction::popup("Baud Rate", bauds, count, listed ? current : "custom");
   if (!value) return;
+  if (!strcmp(value, "auto")) {
+    const bool found = _autoBaud();
+    char msg[32];
+    if (found) snprintf(msg, sizeof(msg), "Detected %lu baud", (unsigned long)_config.baud);
+    ShowStatusAction::show(found ? msg : "No baud rate detected", found ? 1200 : -1);
+    return;
+  }
   if (strcmp(value, "custom") != 0) {
     _config.baud = strtoul(value, nullptr, 10);
     return;
@@ -73,6 +107,56 @@ void UsbSerialHostTerminalScreen::_configFormat() {
   _config.dataBits = value[0] - '0';
   _config.parity   = value[1];
   _config.stopBits = value[2] - '0';
+}
+
+// Opens the adapter at each common rate and keeps the one whose bytes look like
+// serial text. First listens passively (a board already printing is detected
+// without touching it); only if nothing is heard does it send a single CR to
+// nudge line-based devices such as an ELM327. The host stack is already running
+// underneath, so this just reconfigures the port, it does not re-enumerate.
+bool UsbSerialHostTerminalScreen::_autoBaud() {
+  static constexpr uint32_t RATES[] = {115200, 9600, 38400, 57600, 19200, 230400, 4800, 460800};
+  auto& host = UsbHostUtil::instance();
+
+  ShowStatusAction::show("Detecting baud rate...", 0);
+
+  uint32_t bestBaud  = 0;
+  int      bestScore = 0;  // printable bytes seen at the best rate so far
+  uint8_t  buf[128];
+
+  for (uint32_t rate : RATES) {
+    UsbHostUtil::SerialConfig cfg = _config;
+    cfg.baud = rate;
+    if (!host.openSerial(cfg)) continue;
+
+    // Drop whatever was framed at the previous (wrong) rate while it settles.
+    for (uint32_t t = millis(); millis() - t < 60;) host.readSerial(buf, sizeof(buf));
+
+    int printable = 0, total = 0;
+    for (int pass = 0; pass < 2 && total < 4; ++pass) {
+      if (pass == 1) host.writeSerial((const uint8_t*)"\r", 1);  // nudge silent devices
+      const uint32_t window = pass == 0 ? 200 : 300;
+      for (uint32_t t = millis(); millis() - t < window && total < 96;) {
+        const size_t n = host.readSerial(buf, sizeof(buf));
+        for (size_t i = 0; i < n; ++i) {
+          ++total;
+          const uint8_t c = buf[i];
+          if ((c >= 0x20 && c <= 0x7E) || c == '\r' || c == '\n' || c == '\t') ++printable;
+        }
+      }
+    }
+    host.closeSerial();
+
+    // Need a few bytes, mostly printable; keep the rate with the most clean text.
+    if (total >= 3 && printable * 4 >= total * 3 && printable > bestScore) {
+      bestScore = printable;
+      bestBaud  = rate;
+    }
+  }
+
+  if (bestBaud == 0) return false;
+  _config.baud = bestBaud;
+  return true;
 }
 
 TerminalTransport* UsbSerialHostTerminalScreen::_createTransport() {
