@@ -11,6 +11,7 @@
 #include "utils/rf/CC1101Util.h"
 #include "utils/rf/M5RF433Util.h"
 #include "utils/usb/UsbHostUtil.h"
+#include "core/IPower.h"
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -401,21 +402,52 @@ int LuaEngine::_lua_load_usbserial(lua_State* L) {
 int LuaEngine::_usb_open(lua_State* L) {
 #ifdef DEVICE_HAS_USB_HOST
   UsbHostUtil::SerialConfig cfg;  // defaults: 115200 8N1, DTR asserted
+  bool wantPower = false;         // true = board should supply 5V on the port
   if (lua_istable(L, 1)) {
     lua_getfield(L, 1, "baud");     if (lua_isnumber(L, -1))  cfg.baud     = (uint32_t)lua_tonumber(L, -1);   lua_pop(L, 1);
     lua_getfield(L, 1, "dataBits"); if (lua_isnumber(L, -1))  cfg.dataBits = (uint8_t)lua_tonumber(L, -1);    lua_pop(L, 1);
     lua_getfield(L, 1, "stopBits"); if (lua_isnumber(L, -1))  cfg.stopBits = (uint8_t)lua_tonumber(L, -1);    lua_pop(L, 1);
     lua_getfield(L, 1, "parity");   if (lua_isstring(L, -1))  cfg.parity   = lua_tostring(L, -1)[0];          lua_pop(L, 1);
     lua_getfield(L, 1, "dtr");      if (lua_isboolean(L, -1)) cfg.dtrRts   = lua_toboolean(L, -1);            lua_pop(L, 1);
+    lua_getfield(L, 1, "power");    if (lua_isboolean(L, -1)) wantPower    = lua_toboolean(L, -1);            lua_pop(L, 1);
   }
   UsbHostUtil& usb = UsbHostUtil::instance();
-  if (!usb.begin())            { lua_pushboolean(L, 0); lua_pushstring(L, "usb host unavailable"); return 2; }
-  if (!usb.openSerial(cfg))    { lua_pushboolean(L, 0); lua_pushstring(L, "open failed");          return 2; }
+  if (!usb.begin()) { lua_pushboolean(L, 0); lua_pushstring(L, "Can't start USB host"); return 2; }
+
+  // Supply 5V to the attached device when asked and nothing else feeds the
+  // port, mirroring the Serial Host screen (the driver should warn first).
+  if (wantPower && Uni.Power.hasUsbOutput() && !Uni.Power.isUsbPowered())
+    Uni.Power.setUsbOutput(true);
+
+  // begin() switches the PHY to the host controller; enumeration takes a
+  // moment, so wait for the device to attach before opening (the Serial Host
+  // screen waits the same way). Without this, openSerial() races and fails.
+  LuaEngine* eng = _fromState(L);
+  UsbHostUtil::DeviceInfo info;
+  uint32_t deadline = millis() + 4000;
+  while (!usb.device(info)) {
+    if (eng && eng->_exitRequested) { lua_pushboolean(L, 0); lua_pushstring(L, "Cancelled"); return 2; }
+    if (millis() > deadline)        { lua_pushboolean(L, 0); lua_pushstring(L, "No device"); return 2; }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+
+  // Error wording mirrors the Serial Host screen for consistency.
+  if (!usb.openSerial(cfg)) {
+    const char* why;
+    switch (usb.openError()) {
+      case UsbHostUtil::OPEN_NO_DEVICE: why = "No device";            break;
+      case UsbHostUtil::OPEN_NO_MEMORY: why = "Not enough memory";    break;
+      case UsbHostUtil::OPEN_REFUSED:   why = "Can't open device";    break;
+      case UsbHostUtil::OPEN_SETUP:     why = "Device rejected setup"; break;
+      default:                          why = "Can't open device";   break;
+    }
+    lua_pushboolean(L, 0); lua_pushstring(L, why); return 2;
+  }
   lua_pushboolean(L, 1);
   return 1;
 #else
   lua_pushboolean(L, 0);
-  lua_pushstring(L, "no usb host on this board");
+  lua_pushstring(L, "No USB host on this board");
   return 2;
 #endif
 }
@@ -423,6 +455,7 @@ int LuaEngine::_usb_open(lua_State* L) {
 int LuaEngine::_usb_close(lua_State* L) {
 #ifdef DEVICE_HAS_USB_HOST
   UsbHostUtil::instance().closeSerial();
+  if (Uni.Power.isUsbOutputActive()) Uni.Power.setUsbOutput(false);  // drop board 5V
 #endif
   return 0;
 }
