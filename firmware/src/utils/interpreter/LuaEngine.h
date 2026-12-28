@@ -196,6 +196,18 @@ private:
   static int _http_get(lua_State* L);
   static int _http_post(lua_State* L);
 
+  // uni.usbserial.* — text CLI over the USB host serial link (UsbHostUtil).
+  static int _lua_load_usbserial(lua_State* L);
+  static int _usb_open(lua_State* L);
+  static int _usb_close(lua_State* L);
+  static int _usb_isOpen(lua_State* L);
+  static int _usb_device(lua_State* L);
+  static int _usb_write(lua_State* L);
+  static int _usb_writeln(lua_State* L);
+  static int _usb_readline(lua_State* L);
+  static int _usb_readUntil(lua_State* L);
+  static int _usb_flush(lua_State* L);
+
   // True if the script's wifi.connect() actually brought the radio up — used
   // by _cleanupNetwork() to disconnect on exit only when we're the originator.
   bool _scriptStartedWifi = false;

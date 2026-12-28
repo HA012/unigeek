@@ -10,6 +10,7 @@
 #include "ui/actions/ShowStatusAction.h"
 #include "utils/rf/CC1101Util.h"
 #include "utils/rf/M5RF433Util.h"
+#include "utils/usb/UsbHostUtil.h"
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -323,6 +324,7 @@ void LuaEngine::_registerBindings() {
   lua_pushcfunction(_lua, _lua_load_wifi);   lua_setfield(_lua, -2, "uni.wifi");
   lua_pushcfunction(_lua, _lua_load_http);   lua_setfield(_lua, -2, "uni.http");
   lua_pushcfunction(_lua, _lua_load_subghz); lua_setfield(_lua, -2, "uni.subghz");
+  lua_pushcfunction(_lua, _lua_load_usbserial); lua_setfield(_lua, -2, "uni.usbserial");
   lua_pop(_lua, 2);
 
   // Sprite metatable lives in the registry; attached to each sprite userdata.
@@ -373,6 +375,181 @@ int LuaEngine::_lua_load_nav(lua_State* L) {
   lua_pushcfunction(L, _nav_isTouched); lua_setfield(L, -2, "isTouched");
   lua_pushcfunction(L, _nav_hasTouch);  lua_setfield(L, -2, "hasTouch");
   return 1;
+}
+
+// ── uni.usbserial.* ───────────────────────────────────────────────────
+// A text terminal over the USB host serial link (UsbHostUtil). Firmware-
+// agnostic on purpose: it only moves bytes, so any device exposing a text
+// CLI (ELM327, Marauder, Bit Pirate, a router console) is driven from Lua.
+// Reads yield cooperatively like uni.delay so the UI and watchdog stay alive.
+
+int LuaEngine::_lua_load_usbserial(lua_State* L) {
+  lua_newtable(L);
+  lua_pushcfunction(L, _usb_open);      lua_setfield(L, -2, "open");
+  lua_pushcfunction(L, _usb_close);     lua_setfield(L, -2, "close");
+  lua_pushcfunction(L, _usb_isOpen);    lua_setfield(L, -2, "isOpen");
+  lua_pushcfunction(L, _usb_device);    lua_setfield(L, -2, "device");
+  lua_pushcfunction(L, _usb_write);     lua_setfield(L, -2, "write");
+  lua_pushcfunction(L, _usb_writeln);   lua_setfield(L, -2, "writeln");
+  lua_pushcfunction(L, _usb_readline);  lua_setfield(L, -2, "readline");
+  lua_pushcfunction(L, _usb_readUntil); lua_setfield(L, -2, "read_until");
+  lua_pushcfunction(L, _usb_flush);     lua_setfield(L, -2, "flush");
+  return 1;
+}
+
+// open{baud=,dataBits=,parity=,stopBits=,dtr=} -> true | false,err
+int LuaEngine::_usb_open(lua_State* L) {
+#ifdef DEVICE_HAS_USB_HOST
+  UsbHostUtil::SerialConfig cfg;  // defaults: 115200 8N1, DTR asserted
+  if (lua_istable(L, 1)) {
+    lua_getfield(L, 1, "baud");     if (lua_isnumber(L, -1))  cfg.baud     = (uint32_t)lua_tonumber(L, -1);   lua_pop(L, 1);
+    lua_getfield(L, 1, "dataBits"); if (lua_isnumber(L, -1))  cfg.dataBits = (uint8_t)lua_tonumber(L, -1);    lua_pop(L, 1);
+    lua_getfield(L, 1, "stopBits"); if (lua_isnumber(L, -1))  cfg.stopBits = (uint8_t)lua_tonumber(L, -1);    lua_pop(L, 1);
+    lua_getfield(L, 1, "parity");   if (lua_isstring(L, -1))  cfg.parity   = lua_tostring(L, -1)[0];          lua_pop(L, 1);
+    lua_getfield(L, 1, "dtr");      if (lua_isboolean(L, -1)) cfg.dtrRts   = lua_toboolean(L, -1);            lua_pop(L, 1);
+  }
+  UsbHostUtil& usb = UsbHostUtil::instance();
+  if (!usb.begin())            { lua_pushboolean(L, 0); lua_pushstring(L, "usb host unavailable"); return 2; }
+  if (!usb.openSerial(cfg))    { lua_pushboolean(L, 0); lua_pushstring(L, "open failed");          return 2; }
+  lua_pushboolean(L, 1);
+  return 1;
+#else
+  lua_pushboolean(L, 0);
+  lua_pushstring(L, "no usb host on this board");
+  return 2;
+#endif
+}
+
+int LuaEngine::_usb_close(lua_State* L) {
+#ifdef DEVICE_HAS_USB_HOST
+  UsbHostUtil::instance().closeSerial();
+#endif
+  return 0;
+}
+
+int LuaEngine::_usb_isOpen(lua_State* L) {
+#ifdef DEVICE_HAS_USB_HOST
+  lua_pushboolean(L, UsbHostUtil::instance().isSerialOpen() ? 1 : 0);
+#else
+  lua_pushboolean(L, 0);
+#endif
+  return 1;
+}
+
+// device() -> product string (may be "") | nil when nothing attached
+int LuaEngine::_usb_device(lua_State* L) {
+#ifdef DEVICE_HAS_USB_HOST
+  UsbHostUtil::DeviceInfo info;
+  if (UsbHostUtil::instance().device(info)) lua_pushstring(L, info.product);
+  else                                      lua_pushnil(L);
+#else
+  lua_pushnil(L);
+#endif
+  return 1;
+}
+
+// write(raw) -> bytes written
+int LuaEngine::_usb_write(lua_State* L) {
+  const char* s = luaL_checkstring(L, 1);
+  size_t len = strlen(s);
+#ifdef DEVICE_HAS_USB_HOST
+  size_t n = UsbHostUtil::instance().writeSerial((const uint8_t*)s, len);
+  lua_pushnumber(L, (lua_Number)n);
+#else
+  lua_pushnumber(L, 0);
+#endif
+  return 1;
+}
+
+// writeln(s): sends s followed by CR+LF (CR satisfies ELM327; LF satisfies
+// line-buffered CLIs; the unused one is ignored by the device).
+int LuaEngine::_usb_writeln(lua_State* L) {
+  const char* s = luaL_checkstring(L, 1);
+  size_t len = strlen(s);
+#ifdef DEVICE_HAS_USB_HOST
+  UsbHostUtil& usb = UsbHostUtil::instance();
+  if (len) usb.writeSerial((const uint8_t*)s, len);
+  static const uint8_t eol[2] = { '\r', '\n' };
+  usb.writeSerial(eol, 2);
+#endif
+  return 0;
+}
+
+int LuaEngine::_usb_flush(lua_State* L) {
+#ifdef DEVICE_HAS_USB_HOST
+  UsbHostUtil& usb = UsbHostUtil::instance();
+  uint8_t tmp[64];
+  while (usb.readSerial(tmp, sizeof(tmp)) > 0) { /* drop stale RX */ }
+#endif
+  return 0;
+}
+
+// readline(timeout_ms=1000) -> line without terminators | nil on timeout
+int LuaEngine::_usb_readline(lua_State* L) {
+#ifdef DEVICE_HAS_USB_HOST
+  uint32_t timeout = (uint32_t)luaL_optnumber(L, 1, 1000);
+  LuaEngine* eng = _fromState(L);
+  UsbHostUtil& usb = UsbHostUtil::instance();
+  String line;
+  uint32_t deadline = millis() + timeout;
+  while (millis() < deadline) {
+    if (eng && eng->_exitRequested) break;
+    uint8_t b;
+    if (usb.readSerial(&b, 1) == 1) {
+      if (b == '\r' || b == '\n') {
+        if (line.length() > 0) { lua_pushstring(L, line.c_str()); return 1; }
+        // drop a leading CR/LF and keep reading
+      } else {
+        line += (char)b;
+        if (line.length() >= 1024) { lua_pushstring(L, line.c_str()); return 1; }
+      }
+      continue;  // drain fast while bytes are available
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  if (line.length() > 0) lua_pushstring(L, line.c_str());
+  else                   lua_pushnil(L);
+  return 1;
+#else
+  lua_pushnil(L);
+  return 1;
+#endif
+}
+
+// read_until(marker, timeout_ms=2000) -> data, found
+//   found=true  when marker was seen (data includes everything up to it)
+//   found=false on timeout (data is whatever arrived, possibly "")
+int LuaEngine::_usb_readUntil(lua_State* L) {
+#ifdef DEVICE_HAS_USB_HOST
+  const char* marker = luaL_checkstring(L, 1);
+  uint32_t timeout   = (uint32_t)luaL_optnumber(L, 2, 2000);
+  LuaEngine* eng = _fromState(L);
+  UsbHostUtil& usb = UsbHostUtil::instance();
+  String buf;
+  bool haveMarker = (marker[0] != '\0');
+  uint32_t deadline = millis() + timeout;
+  while (millis() < deadline) {
+    if (eng && eng->_exitRequested) break;
+    uint8_t chunk[64];
+    size_t n = usb.readSerial(chunk, sizeof(chunk));
+    if (n > 0) {
+      for (size_t i = 0; i < n; i++) buf += (char)chunk[i];
+      if (haveMarker && buf.indexOf(String(marker)) >= 0) {
+        lua_pushstring(L, buf.c_str()); lua_pushboolean(L, 1); return 2;
+      }
+      if (buf.length() >= 4096) { lua_pushstring(L, buf.c_str()); lua_pushboolean(L, 0); return 2; }
+      continue;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  lua_pushstring(L, buf.c_str());
+  lua_pushboolean(L, 0);
+  return 2;
+#else
+  lua_pushnil(L);
+  lua_pushboolean(L, 0);
+  return 2;
+#endif
 }
 
 // ── exit() ────────────────────────────────────────────────────────────
